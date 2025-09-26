@@ -1005,10 +1005,7 @@ function getApiBase() {
         // 2) Persisted override
         const stored = localStorage.getItem(API_STORAGE_KEY);
         if (stored) return stored;
-        // 3) Default: localhost in dev
-        const host = window.location.hostname;
-        if (host === 'localhost' || host === '127.0.0.1') return 'http://localhost:3000';
-        // 4) Always use your Vercel backend in production
+        // 3) Always use production Vercel backend first
         return 'https://mental-health-chatbot-opal-three.vercel.app';
     } catch {
         return 'https://mental-health-chatbot-opal-three.vercel.app';
@@ -1022,19 +1019,92 @@ async function callGemini(messages, theme) {
             console.warn('[Saathi] No API endpoint configured. Using local fallback. Add ?api=https://your-api or set localStorage saathi_api_base');
             return null;
         }
+        
+        console.log(`[Saathi] Attempting API call to: ${base}/api/chat`);
         const res = await fetch(`${base}/api/chat`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ theme: theme || currentTheme || 'general', messages })
         });
-        if (!res.ok) throw new Error('Network error');
+        
+        if (!res.ok) {
+            console.error(`[Saathi] API request failed with status: ${res.status} ${res.statusText}`);
+            throw new Error(`Network error: ${res.status} ${res.statusText}`);
+        }
+        
         const data = await res.json();
-        if (!data.ok) throw new Error(data.error || 'AI error');
+        if (!data.ok) {
+            console.error('[Saathi] API returned error:', data.error);
+            throw new Error(data.error || 'AI error');
+        }
+        
+        console.log('[Saathi] API call successful, received response');
         return data.text || '';
     } catch (e) {
-        console.error('AI request failed, using local fallback:', e);
+        console.error('[Saathi] AI request failed, trying alternative endpoints...', e);
+        
+        // Try alternative endpoints if the primary fails
+        const alternatives = tryAlternativeAPIs(messages, theme);
+        if (alternatives) {
+            return alternatives;
+        }
+        
+        console.error('[Saathi] All API endpoints failed, using local fallback');
         return null; // fallback to local heuristic
     }
+}
+
+async function tryAlternativeAPIs(messages, theme) {
+    // Check if user has configured an alternative API (like OpenAI, Claude, etc.)
+    const altApiKey = localStorage.getItem('saathi_alt_api_key');
+    const altApiUrl = localStorage.getItem('saathi_alt_api_url');
+    
+    if (altApiKey && altApiUrl) {
+        try {
+            console.log('[Saathi] Trying alternative API endpoint...');
+            const systemMessage = getSystemInstruction(theme);
+            const fullMessages = [
+                { role: 'system', content: systemMessage },
+                ...messages
+            ];
+            
+            const res = await fetch(altApiUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${altApiKey}`
+                },
+                body: JSON.stringify({
+                    model: 'gpt-3.5-turbo', // default model
+                    messages: fullMessages,
+                    max_tokens: 500,
+                    temperature: 0.7
+                })
+            });
+            
+            if (res.ok) {
+                const data = await res.json();
+                console.log('[Saathi] Alternative API call successful');
+                return data.choices?.[0]?.message?.content || null;
+            }
+        } catch (e) {
+            console.error('[Saathi] Alternative API also failed:', e);
+        }
+    }
+    
+    return null;
+}
+
+function getSystemInstruction(theme) {
+    const instructions = {
+        'stress': 'You are a supportive mental health assistant focused on helping students manage stress. Provide empathetic, practical advice.',
+        'anxiety': 'You are a mental health support assistant specializing in anxiety management for students. Offer calming, evidence-based strategies.',
+        'relationships': 'You are a mental health assistant helping students with relationship challenges. Be understanding and provide balanced advice.',
+        'mood': 'You are a mental health support assistant focused on mood management and emotional wellness for students.',
+        'general': 'You are a supportive mental health assistant for students. Provide empathetic, helpful responses to mental health concerns.'
+    };
+    
+    return instructions[theme] || instructions['general'];
 }
 
 const addAIResponse = async (userMessage) => {
@@ -1057,9 +1127,12 @@ const addAIResponse = async (userMessage) => {
     }
 
     let aiResponse = await callGemini(msgs, currentTheme);
+    let isUsingFallback = false;
     if (!aiResponse) {
         // Fallback to built-in heuristic if API failed
         aiResponse = generateAIResponse(userMessage);
+        isUsingFallback = true;
+        console.warn('[Saathi] Using local fallback response - AI backend unavailable');
     }
 
     const timestamp = new Date().toLocaleTimeString('en-US', { 
@@ -1068,6 +1141,8 @@ const addAIResponse = async (userMessage) => {
         hour12: true 
     });
     const formattedAIResponse = (aiResponse || '').replace(/\n/g, '<br>');
+    const fallbackWarning = isUsingFallback ? 
+        '<div class="text-xs text-orange-600 dark:text-orange-400 mb-2 p-2 bg-orange-50 dark:bg-orange-900/20 rounded border border-orange-200 dark:border-orange-800"><span class="material-icons text-sm">warning</span> AI backend unavailable - using local responses</div>' : '';
     const aiMessage = document.createElement('div');
     aiMessage.className = 'flex items-start gap-4 message-slide-in';
     aiMessage.innerHTML = `
@@ -1075,6 +1150,7 @@ const addAIResponse = async (userMessage) => {
             <span class="material-icons text-2xl">psychology</span>
         </div>
         <div class="bg-gradient-to-br from-violet-50 to-purple-50 dark:from-[var(--bg-secondary)] dark:to-[var(--bg-tertiary)] border border-violet-100 dark:border-[var(--border-color)] rounded-2xl p-3 max-w-md shadow-sm message-bubble">
+            ${fallbackWarning}
             <p class="text-gray-800 dark:text-[var(--text-primary)] leading-relaxed" style="white-space: pre-wrap;">${formattedAIResponse}</p>
             <div class="text-xs text-gray-500 dark:text-gray-400 mt-2 text-right">${timestamp}</div>
             <div class="message-reactions">
@@ -1599,6 +1675,68 @@ const exportConversation = () => {
     
     console.log('Conversation exported');
 };
+
+// API Configuration Helper
+function showAPIConfiguration() {
+    const modal = document.createElement('div');
+    modal.className = 'fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50';
+    modal.innerHTML = `
+        <div class="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-lg max-w-md w-full mx-4">
+            <h3 class="text-lg font-semibold mb-4 text-gray-900 dark:text-white">Configure AI API</h3>
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                        Alternative API URL (e.g., OpenAI)
+                    </label>
+                    <input type="url" id="alt-api-url" class="w-full px-3 py-2 border border-gray-300 rounded-md dark:border-gray-600 dark:bg-gray-700 dark:text-white" 
+                           placeholder="https://api.openai.com/v1/chat/completions"
+                           value="${localStorage.getItem('saathi_alt_api_url') || ''}">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                        API Key
+                    </label>
+                    <input type="password" id="alt-api-key" class="w-full px-3 py-2 border border-gray-300 rounded-md dark:border-gray-600 dark:bg-gray-700 dark:text-white" 
+                           placeholder="Your API key"
+                           value="${localStorage.getItem('saathi_alt_api_key') || ''}">
+                </div>
+                <div class="text-sm text-gray-600 dark:text-gray-400">
+                    <p><strong>Note:</strong> This will enable real AI responses when the primary backend is unavailable.</p>
+                    <p>Your API key is stored locally and never shared.</p>
+                </div>
+                <div class="flex gap-2">
+                    <button onclick="saveAPIConfig()" class="flex-1 bg-violet-600 text-white px-4 py-2 rounded hover:bg-violet-700">
+                        Save
+                    </button>
+                    <button onclick="this.closest('.fixed').remove()" class="flex-1 bg-gray-300 dark:bg-gray-600 text-gray-700 dark:text-gray-300 px-4 py-2 rounded hover:bg-gray-400 dark:hover:bg-gray-500">
+                        Cancel
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+}
+
+function saveAPIConfig() {
+    const url = document.getElementById('alt-api-url').value.trim();
+    const key = document.getElementById('alt-api-key').value.trim();
+    
+    if (url) localStorage.setItem('saathi_alt_api_url', url);
+    else localStorage.removeItem('saathi_alt_api_url');
+    
+    if (key) localStorage.setItem('saathi_alt_api_key', key);
+    else localStorage.removeItem('saathi_alt_api_key');
+    
+    document.querySelector('.fixed').remove();
+    
+    // Show confirmation
+    const notification = document.createElement('div');
+    notification.className = 'fixed top-4 right-4 bg-green-500 text-white px-4 py-2 rounded shadow-lg z-50';
+    notification.textContent = 'API configuration saved!';
+    document.body.appendChild(notification);
+    setTimeout(() => notification.remove(), 3000);
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     const ensureDefaultThemeOnLoad = () => {
